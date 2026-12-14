@@ -10,9 +10,13 @@
  * - Sends `reasoning.effort: "disabled"` instead of the selected thinking level, and records it on
  *   each reply, so later requests replay the same effort (see "Why replies are relabeled" below).
  * - Adds a `persistent_mode` system prompt section with working instructions, and a
- *   `persistent_deadline` section with the turn's deadline, 24 hours after each user prompt.
- * - Between tool calls, adds a hidden time reminder every 15 minutes and renews the deadline after
- *   12 hours, as Codex's bundled budget does.
+ *   `persistent_deadline` section with the turn's deadline, set when each user prompt starts a turn.
+ * - Budget: by default Codex's bundled one, 24 hours renewed every 12 hours (only the deadline the
+ *   model sees moves, so the turn has no hard limit). A budget given to the command, such as
+ *   `/persistent 4h`, is a fixed deadline that is not renewed.
+ * - After every tool batch, adds a hidden `<current_time_reminder>`, as Codex does before every
+ *   request in persistent mode (its default reminder interval is one second). Codex sends it as a
+ *   developer message; pi extensions can add it only as a hidden user-role message.
  * - Activates `curr_time` and `sleep` tools, like Codex's `clock` namespace.
  *
  * Why replies are relabeled: pi rebuilds the whole request from the session every time. Before each
@@ -25,6 +29,9 @@
  * Usage:
  * - `pi -e examples/extensions/persistent-mode.ts --model openai-codex/gpt-6.3-astra`
  * - `/persistent` toggles, `/persistent on` and `/persistent off` set it.
+ * - `/persistent 4h` (or `/persistent on 90m`, `2d`) turns it on with a fixed budget per turn;
+ *   `/persistent on default` returns to the renewed 24-hour budget. A new budget applies from the
+ *   next prompt.
  */
 
 import type { Model } from "@earendil-works/pi-ai";
@@ -37,9 +44,13 @@ const SUPPORTED_APIS = new Set<string>(["openai-codex-responses", "openai-respon
 /** Models whose backend offers the `disabled` (persistent) effort. Codex lists it for GPT-6.3 Astra. */
 const SUPPORTED_MODEL_IDS = new Set(["gpt-6.3-astra"]);
 const PERSISTENT_EFFORT = "disabled";
-const BUDGET_MS = 24 * 60 * 60 * 1000;
-const RENEW_AFTER_MS = 12 * 60 * 60 * 1000;
-const REMINDER_INTERVAL_MS = 15 * 60 * 1000;
+/** Codex's bundled persistent budget: 24 hours, with the model-visible deadline renewed every 12 hours. */
+const DEFAULT_BUDGET_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_RENEW_AFTER_MS = 12 * 60 * 60 * 1000;
+/** Codex's default current-time reminder interval. */
+const REMINDER_INTERVAL_MS = 1000;
+const MAX_BUDGET_MS = 30 * 24 * 60 * 60 * 1000;
+const DURATION_UNITS_MS: Record<string, number> = { m: 60_000, h: 3_600_000, d: 86_400_000 };
 const MAX_SLEEP_MS = 12 * 60 * 60 * 1000;
 const SLEEP_POLL_MS = 500;
 const TOOL_NAMES = ["curr_time", "sleep"];
@@ -66,10 +77,14 @@ interface ResponsesPayload {
 
 interface PersistentState {
 	enabled: boolean;
+	/** Fixed budget per turn; absent for the default renewed budget. */
+	budgetMs?: number;
 }
 
 export default function persistentMode(pi: ExtensionAPI) {
 	let enabled = false;
+	/** Fixed budget per turn set with the command; undefined for the default renewed budget. */
+	let budgetMs: number | undefined;
 	/** Deadline of the current user turn, in epoch milliseconds. */
 	let deadline: number | undefined;
 	/** When the deadline was last set or renewed. */
@@ -122,19 +137,29 @@ export default function persistentMode(pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("persistent", {
-		description: "Toggle persistent mode for GPT-6.3 Astra (on, off, or no argument to toggle)",
+		description: "Persistent mode for GPT-6.3 Astra: on [budget], off, a budget such as 4h, or no argument to toggle",
 		getArgumentCompletions: (prefix) =>
-			["on", "off"].filter((value) => value.startsWith(prefix)).map((value) => ({ value, label: value })),
+			["on", "off", "on default", "4h", "24h"]
+				.filter((value) => value.startsWith(prefix))
+				.map((value) => ({ value, label: value })),
 		handler: async (args, ctx) => {
-			const arg = args.trim();
-			const next = arg === "on" ? true : arg === "off" ? false : !enabled;
+			const command = parseCommand(args);
+			if (command.kind === "invalid") {
+				ctx.ui.notify(command.message, "error");
+				return;
+			}
+			const next = command.kind === "off" ? false : command.kind === "toggle" ? !enabled : true;
 			if (next && !isSupported(ctx)) {
 				ctx.ui.notify(`Persistent mode needs ${[...SUPPORTED_MODEL_IDS].join(", ")} on a Responses API.`, "error");
 				return;
 			}
+			if (command.kind === "on") budgetMs = command.budget === "default" ? undefined : command.budget;
 			setEnabled(next, ctx);
-			pi.appendEntry<PersistentState>(STATE_ENTRY, { enabled });
-			ctx.ui.notify(`Persistent mode ${enabled ? "on" : "off"}`, "info");
+			pi.appendEntry<PersistentState>(STATE_ENTRY, { enabled, budgetMs });
+			ctx.ui.notify(
+				enabled ? `Persistent mode on, ${describeBudget(budgetMs)} per turn` : "Persistent mode off",
+				"info",
+			);
 		},
 	});
 
@@ -153,7 +178,7 @@ export default function persistentMode(pi: ExtensionAPI) {
 		// A user prompt starts a new turn with a fresh budget; a run started by an extension message continues the turn.
 		if (event.messageType === "user" || deadline === undefined) {
 			budgetStart = Date.now();
-			deadline = budgetStart + BUDGET_MS;
+			deadline = budgetStart + (budgetMs ?? DEFAULT_BUDGET_MS);
 			lastReminder = budgetStart;
 		}
 		sections.persistent_mode = INSTRUCTIONS;
@@ -164,13 +189,14 @@ export default function persistentMode(pi: ExtensionAPI) {
 	pi.on("turn_end", async (event, ctx) => {
 		if (!enabled || !isSupported(ctx) || event.toolResults.length === 0 || deadline === undefined) return;
 		const now = Date.now();
-		const renew = budgetStart !== undefined && now - budgetStart >= RENEW_AFTER_MS;
+		// Only the default budget renews; a budget the user set is a fixed deadline.
+		const renew = budgetMs === undefined && budgetStart !== undefined && now - budgetStart >= DEFAULT_RENEW_AFTER_MS;
 		if (!renew && now - lastReminder < REMINDER_INTERVAL_MS) return;
 		lastReminder = now;
-		const lines = [`Current time: ${formatTime(now)}`];
+		const lines = [`<current_time_reminder>It is ${formatTime(now)}.</current_time_reminder>`];
 		if (renew) {
 			budgetStart = now;
-			deadline = now + BUDGET_MS;
+			deadline = now + DEFAULT_BUDGET_MS;
 			lines.push(`Task deadline: ${formatTime(deadline)}. This replaces the previous task deadline.`);
 		}
 		updateStatus(ctx);
@@ -223,6 +249,7 @@ export default function persistentMode(pi: ExtensionAPI) {
 		}
 		deadline = undefined;
 		budgetStart = undefined;
+		budgetMs = state?.budgetMs;
 		setEnabled(state?.enabled ?? false, ctx);
 	}
 
@@ -262,6 +289,47 @@ function supportedModel(ctx: ExtensionContext): Model<ResponsesApi> | undefined 
 
 function isSupported(ctx: ExtensionContext): boolean {
 	return supportedModel(ctx) !== undefined;
+}
+
+type PersistentCommand =
+	| { kind: "toggle" }
+	| { kind: "off" }
+	| { kind: "on"; budget?: number | "default" }
+	| { kind: "invalid"; message: string };
+
+/** Parse `/persistent` arguments: nothing, `on`, `off`, `on <budget>`, or `<budget>`. */
+function parseCommand(args: string): PersistentCommand {
+	const words = args
+		.trim()
+		.split(/\s+/)
+		.filter((word) => word.length > 0);
+	if (words.length === 0) return { kind: "toggle" };
+	if (words.length === 1 && words[0] === "off") return { kind: "off" };
+	const budgetWord = words[0] === "on" ? words[1] : words[0];
+	if (words.length > (words[0] === "on" ? 2 : 1))
+		return { kind: "invalid", message: "Usage: /persistent [on [budget] | off | budget]" };
+	if (budgetWord === undefined) return { kind: "on" };
+	if (budgetWord === "default") return { kind: "on", budget: "default" };
+	const budget = parseDuration(budgetWord);
+	if (budget === undefined) {
+		return {
+			kind: "invalid",
+			message: `Invalid budget "${budgetWord}". Use minutes, hours, or days up to 30d, such as 90m, 4h, or 2d.`,
+		};
+	}
+	return { kind: "on", budget };
+}
+
+/** Milliseconds for a duration such as `90m`, `4h`, `1.5d`; undefined when invalid or out of range. */
+function parseDuration(text: string): number | undefined {
+	const match = /^(\d+(?:\.\d+)?)([mhd])$/.exec(text);
+	if (!match) return undefined;
+	const ms = Math.round(Number(match[1]) * DURATION_UNITS_MS[match[2]]);
+	return ms >= 60_000 && ms <= MAX_BUDGET_MS ? ms : undefined;
+}
+
+function describeBudget(budgetMs: number | undefined): string {
+	return budgetMs === undefined ? "24h renewed every 12h" : `${formatDuration(budgetMs)} fixed`;
 }
 
 function isConfigurationUpdate(item: { type?: unknown }): item is ConfigurationUpdate {
